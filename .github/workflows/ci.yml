@@ -1,0 +1,140 @@
+name: CI Pipeline
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality-and-security:
+    name: Format, Secret Scan & Dependency Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+      - run: npm ci
+      - name: Verify Prettier formatting
+        run: npm run format:check
+      - name: Run repository secret scan
+        run: npm run security:secrets
+      - name: Run Gitleaks secret scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Audit production dependencies (advisory for upstream major upgrades)
+        continue-on-error: true
+        run: npm run security:audit
+
+  blockchain:
+    name: Smart Contracts (Solhint, Hardhat & Coverage)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+      - run: npm ci
+      - run: npm run lint --workspace=blockchain
+      - run: npm run compile --workspace=blockchain
+      - run: npm test --workspace=blockchain
+      - run: npm run coverage --workspace=blockchain
+
+  server:
+    name: Backend API (Lint, Build & Jest Coverage)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+      - run: npm ci
+      - run: npm run lint --workspace=server
+      - run: npm run build --workspace=server
+      - run: npm run test:coverage --workspace=server
+
+  client:
+    name: Frontend SPA (Lint, Build & Vitest Coverage)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+      - run: npm ci
+      - run: npm run lint --workspace=client
+      - run: npm run build --workspace=client
+      - run: npm run test:coverage --workspace=client
+
+  e2e:
+    name: Full-Stack Playwright E2E
+    runs-on: ubuntu-latest
+    needs: [blockchain, server, client]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+      - run: npm ci
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+        working-directory: client
+      - name: Run full-stack E2E against local Hardhat node
+        env:
+          CI: 'true'
+          NODE_ENV: development
+          PORT: '5000'
+          USE_IN_MEMORY_DB: 'true'
+          SEED_DEMO_DATA: 'true'
+          IPFS_MODE: local
+          ETHEREUM_RPC_URL: http://127.0.0.1:8545
+          ENABLE_RELAYED_SIGNING: 'true'
+          # Default Hardhat dev account #0 for ephemeral CI node only
+          ISSUER_PRIVATE_KEY: '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80' # secret-scan: allow-test-key
+          JWT_SECRET: ci-ephemeral-jwt-secret-key-at-least-32-chars
+        run: |
+          npx --workspace=blockchain hardhat node > /tmp/hardhat.log 2>&1 &
+          HARDHAT_PID=$!
+          for i in $(seq 1 30); do
+            curl -sf http://127.0.0.1:8545 -H 'Content-Type: application/json' \
+              -d '{"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":1}' > /dev/null && break
+            sleep 1
+          done
+          npm run deploy:local
+          npx --workspace=server tsx src/server.ts > /tmp/server.log 2>&1 &
+          SERVER_PID=$!
+          npx --workspace=client vite --host --port 5173 > /tmp/client.log 2>&1 &
+          CLIENT_PID=$!
+          trap "kill $CLIENT_PID $SERVER_PID $HARDHAT_PID 2>/dev/null || true" EXIT
+          for i in $(seq 1 45); do
+            curl -sf http://127.0.0.1:5000/api/health > /dev/null && break
+            sleep 1
+          done
+          for i in $(seq 1 30); do
+            curl -sf http://localhost:5173 > /dev/null && break
+            sleep 1
+          done
+          npm run test:e2e
+      - name: Upload Playwright report on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: client/playwright-report/
+          retention-days: 7

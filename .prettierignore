@@ -1,0 +1,17 @@
+node_modules/
+dist/
+build/
+coverage/
+blockchain/artifacts/
+blockchain/cache/
+blockchain/typechain-types/
+blockchain/deployments/
+client/dist/
+client/playwright-report/
+client/test-results/
+server/dist/
+server/.local-ipfs/
+package-lock.json
+server/src/config/CertificateVerification.json
+client/src/contracts/CertificateVerification.json
+*.sol
